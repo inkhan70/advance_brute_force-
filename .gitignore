@@ -1,0 +1,6 @@
+*.zip
+*.aab
+*.apk
+__pycache__/
+*.pyc
+.DS_Store

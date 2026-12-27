@@ -1,6 +1,0 @@
-{
-  "name": "Cadence",
-  "description": "Precision focus timer, interval cadence, and guided breathwork studio.",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}
