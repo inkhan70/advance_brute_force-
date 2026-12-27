@@ -109,6 +109,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install "buildozer>=1.6.0" "cython<3.0"
+          python tools/buildozer_ignore_prerelease_sdk.py
 
       # ---------------------------------------------------------------------
       # Guard: the spec and this workflow must agree on the Android SDK/NDK
