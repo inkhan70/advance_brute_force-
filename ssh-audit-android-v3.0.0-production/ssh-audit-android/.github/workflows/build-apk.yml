@@ -1,0 +1,273 @@
+name: Build Android APK
+
+# ---------------------------------------------------------------------------
+# CI for SSH Security Auditor:
+#   1. engine + GUI smoke tests (fast, no network)
+#   2. Buildozer build of a SIGNED RELEASE APK (zipaligned + apksigner)
+#      -> falls back to a debug APK only when signing secrets are missing
+#         and the build is not a tag.
+#
+# ANDROID VERSION SUPPORT (must match buildozer.spec):
+#   android.minapi = 24  -> Android 7.0 (Nougat) and every newer version
+#   android.api    = 36  -> Android 16 (Google Play requirement since 2026)
+#   android.ndk    = 28c -> recommended NDK, 16 KB page aligned by default
+#   android.ndk_api= 24  -> native code compiled against the minimum API
+# The "Verify Android SDK config" step fails the build if these drift.
+#
+# SIGNING SECRETS (Settings -> Secrets and variables -> Actions):
+#   ANDROID_KEYSTORE_BASE64   base64 of your release keystore (.jks)
+#   ANDROID_KEYSTORE_PASSWORD keystore password
+#   ANDROID_KEY_ALIAS         key alias
+#   ANDROID_KEY_PASSWORD       key password (often same as keystore password)
+# On tag pushes (v*) these four secrets are REQUIRED; the job fails without
+# them so an unsigned APK is never published as a release.
+# ---------------------------------------------------------------------------
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch: {}
+
+concurrency:
+  group: apk-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write   # needed only for Release upload on tags
+
+jobs:
+  test:
+    name: Engine + GUI tests
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install test dependencies (Kivy only)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "kivy==2.3.1"
+
+      - name: Compile check
+        run: python -m py_compile ssh_audit.py main.py
+
+      - name: Engine self-test (stubbed SSH, no network)
+        run: python tests/selftest.py
+
+      - name: Headless GUI smoke test
+        run: |
+          # libGL + Xvfb are needed for a real SDL2 window on the runner.
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb libgl1 libgl1-mesa-dri libglx-mesa0 libegl1 libgles2 libmtdev1
+          xvfb-run -a env SDL_VIDEODRIVER=x11 KIVY_NO_ARGS=1 python tests/gui_smoketest.py
+
+  build-apk:
+    name: Build Android APK
+    needs: test
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    env:
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      # ---------------------------------------------------------------------
+      # System packages required by python-for-android / the NDK toolchain.
+      # ---------------------------------------------------------------------
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git zip unzip openjdk-17-jdk-headless \
+            autoconf automake libtool pkg-config \
+            zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 \
+            cmake libffi-dev libssl-dev \
+            build-essential ccache
+          echo "JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64" >> "$GITHUB_ENV"
+
+      - name: Install Buildozer + Cython
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "buildozer>=1.6.0" "cython<3.0"
+
+      # ---------------------------------------------------------------------
+      # Guard: the spec and this workflow must agree on the Android SDK/NDK
+      # values. If someone edits one and not the other, fail fast with a clear
+      # message instead of producing an APK that fails Play or Android 7+.
+      # ---------------------------------------------------------------------
+      - name: Verify Android SDK config
+        run: |
+          set -e
+          echo "--- buildozer.spec Android settings ---"
+          grep -E '^android\.(api|minapi|ndk|ndk_api)\s*=' buildozer.spec
+          check() {
+            key="$1"; want="$2"
+            got=$(grep -E "^${key}\s*=" buildozer.spec | head -n1 | sed -E 's/.*=\s*//' | tr -d '[:space:]')
+            if [ "$got" != "$want" ]; then
+              echo "::error::${key} is '${got}' but this workflow expects '${want}'. Update buildozer.spec or the workflow so they agree."
+              exit 1
+            fi
+            echo "OK  ${key} = ${got}"
+          }
+          check android.minapi 24
+          check android.api 36
+          check android.ndk 28c
+          check android.ndk_api 24
+          APP_VERSION=$(grep -E '^version\s*=' buildozer.spec | head -n1 | sed -E 's/.*=\s*//' | tr -d '[:space:]')
+          echo "APP_VERSION=${APP_VERSION}" >> "$GITHUB_OUTPUT"
+        id: cfg
+
+      # ---------------------------------------------------------------------
+      # Caches. The Android SDK/NDK + p4a build tree is several GB, so caching
+      # ~/.buildozer and the local .buildozer dir turns a ~30 min cold build
+      # into a few minutes on subsequent runs.
+      # ---------------------------------------------------------------------
+      - name: Cache Buildozer global directory
+        uses: actions/cache@v4
+        with:
+          path: ~/.buildozer
+          key: buildozer-global-${{ runner.os }}-api36-ndk28c-${{ hashFiles('buildozer.spec') }}
+          restore-keys: |
+            buildozer-global-${{ runner.os }}-api36-ndk28c-
+            buildozer-global-${{ runner.os }}-
+
+      - name: Cache Buildozer local directory
+        uses: actions/cache@v4
+        with:
+          path: .buildozer
+          key: buildozer-local-${{ runner.os }}-api36-ndk28c-${{ hashFiles('buildozer.spec') }}
+          restore-keys: |
+            buildozer-local-${{ runner.os }}-api36-ndk28c-
+            buildozer-local-${{ runner.os }}-
+
+      # ---------------------------------------------------------------------
+      # Decide build mode. Signed release when all signing secrets exist;
+      # otherwise debug, except on tag pushes where signing is mandatory.
+      # ---------------------------------------------------------------------
+      - name: Check signing secrets
+        id: signing
+        run: |
+          set -e
+          missing=0
+          for v in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!v:-}" ]; then
+              echo "::warning::Secret ${v} is not set."
+              missing=1
+            fi
+          done
+          if [ "$missing" -eq 0 ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "Signing secrets present: building signed RELEASE APK."
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "::error::Tag releases require all four Android signing secrets."
+            exit 1
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Signing secrets missing: building DEBUG APK instead of a signed release."
+          fi
+
+      # ---------------------------------------------------------------------
+      # Build. `yes |` auto-accepts any remaining Android SDK licence prompt.
+      # ---------------------------------------------------------------------
+      - name: Build signed release APK (Buildozer)
+        if: steps.signing.outputs.signed == 'true'
+        run: |
+          set -o pipefail
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          yes | buildozer -v android release 2>&1 | tee buildozer.log
+
+          UNSIGNED=$(ls -1 bin/*release*.apk | grep -v 'release-signed' | head -n 1 || true)
+          if [ -z "$UNSIGNED" ]; then
+            echo "::error::No release APK found in bin/"
+            ls -la bin/ || true
+            exit 1
+          fi
+          echo "Unsigned release APK: $UNSIGNED"
+
+          BUILD_TOOLS=$(dirname "$(find ~/.buildozer/android/platform/android-sdk/build-tools -name apksigner | sort -V | tail -n 1)")
+          echo "Using build-tools: $BUILD_TOOLS"
+          export PATH="$BUILD_TOOLS:$PATH"
+
+          OUT="bin/sshaudit-${{ steps.cfg.outputs.APP_VERSION }}-release-signed.apk"
+          zipalign -p -f 4 "$UNSIGNED" "$RUNNER_TEMP/aligned.apk"
+          apksigner sign \
+            --ks "$RUNNER_TEMP/release.keystore" \
+            --ks-key-alias "$ANDROID_KEY_ALIAS" \
+            --ks-pass "env:ANDROID_KEYSTORE_PASSWORD" \
+            --key-pass "env:ANDROID_KEY_PASSWORD" \
+            --out "$OUT" \
+            "$RUNNER_TEMP/aligned.apk"
+          apksigner verify --verbose --print-certs "$OUT"
+          rm -f "$RUNNER_TEMP/release.keystore"
+          echo "APK=$OUT" >> "$GITHUB_OUTPUT"
+        id: build_release
+
+      - name: Build debug APK (Buildozer)
+        if: steps.signing.outputs.signed != 'true'
+        run: |
+          set -o pipefail
+          yes | buildozer -v android debug 2>&1 | tee buildozer.log
+          APK=$(ls -1 bin/*.apk | head -n 1)
+          echo "APK=$APK" >> "$GITHUB_OUTPUT"
+        id: build_debug
+
+      - name: Locate APK
+        id: apk
+        run: |
+          set -e
+          APK="${{ steps.build_release.outputs.APK }}${{ steps.build_debug.outputs.APK }}"
+          if [ -z "$APK" ] || [ ! -f "$APK" ]; then
+            echo "::error::APK not found"
+            ls -la bin/ || true
+            exit 1
+          fi
+          echo "Found APK: $APK"
+          echo "path=$APK" >> "$GITHUB_OUTPUT"
+          echo "name=$(basename "$APK")" >> "$GITHUB_OUTPUT"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ssh-audit-apk-${{ steps.signing.outputs.signed == 'true' && 'release-signed' || 'debug' }}
+          path: ${{ steps.apk.outputs.path }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: buildozer-log
+          path: buildozer.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+      # ---------------------------------------------------------------------
+      # On a version tag (v*), attach the signed APK to a GitHub Release.
+      # ---------------------------------------------------------------------
+      - name: Attach APK to Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ steps.apk.outputs.path }}
+          generate_release_notes: true
