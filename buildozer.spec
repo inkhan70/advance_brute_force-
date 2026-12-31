@@ -40,9 +40,13 @@ version = 3.0.0
 requirements = python3,kivy,pillow,paramiko,cryptography,bcrypt,pynacl,cffi,pycparser,pyjnius,android
 
 # (str) Custom source folders for requirements
-# Recipes in ./recipes override python-for-android's recipes. The local bcrypt
-# recipe pins the host build prerequisites (cffi 2.0.x + pycparser) so the
-# build does not download the broken cffi 2.1.x egg. See recipes/bcrypt.
+# Recipes in ./recipes override python-for-android's recipes:
+#   * recipes/bcrypt       -> pins the host build prerequisites (cffi 2.0.x +
+#                             pycparser) so the build does not download the
+#                             broken cffi 2.1.x egg.
+#   * recipes/cryptography -> patches build.rs to use the target Python include
+#                             dir, so the 32-bit armeabi-v7a Rust build does not
+#                             use the 64-bit host headers (LONG_BIT error).
 p4a.local_recipes = ./recipes
 # p4a.branch = master
 
