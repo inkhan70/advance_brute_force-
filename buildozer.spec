@@ -19,7 +19,7 @@ source.dir = .
 source.include_exts = py,png,jpg,jpeg,kv,atlas,json,txt,csv
 
 # (list) Source files to exclude (keep wordlists included for sample lists)
-source.exclude_dirs = bin,.buildozer,__pycache__,tests,.git,.github,.venv,docs,build
+source.exclude_dirs = bin,.buildozer,__pycache__,tests,recipes,tools,.git,.github,.venv,docs,build
 
 # (str) Application versioning
 version = 3.0.0
@@ -40,6 +40,10 @@ version = 3.0.0
 requirements = python3,kivy,pillow,paramiko,cryptography,bcrypt,pynacl,cffi,pycparser,pyjnius,android
 
 # (str) Custom source folders for requirements
+# Recipes in ./recipes override python-for-android's recipes. The local bcrypt
+# recipe pins the host build prerequisites (cffi 2.0.x + pycparser) so the
+# build does not download the broken cffi 2.1.x egg. See recipes/bcrypt.
+p4a.local_recipes = ./recipes
 # p4a.branch = master
 
 # (str) Bootstrap used by python-for-android
