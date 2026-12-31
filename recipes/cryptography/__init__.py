@@ -52,6 +52,11 @@ class CryptographyRecipe(RustCompiledComponentsRecipe):
         env["{}_OPENSSL_LIB_DIR".format(build_target)] = join(openssl_build_dir)
         python_recipe = Recipe.get_recipe('python3', self.ctx)
         env['CRYPTOGRAPHY_TARGET_PYTHON_INCLUDE'] = python_recipe.include_root(arch.arch)
+        # maturin cannot infer the Android API level for the armeabi-v7a
+        # target from the sysroot path, so it aborts with
+        # "Failed to determine Android API level". Set it explicitly to the
+        # NDK API we compile against (matches the android_<api> wheel tag).
+        env['ANDROID_API_LEVEL'] = str(self.ctx.ndk_api)
         return env
 
     def prebuild_arch(self, arch):
